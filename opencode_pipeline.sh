@@ -37,13 +37,35 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG_DIR="$REPO_ROOT/.opencode_logs"
-WORKTREE_BASE="$HOME/.opencode-worktrees/comic-pile"
+
+# Derive repo name from git remote, falling back to directory name.
+# Override with REPO_NAME env var to set explicitly.
+if [[ -z "${REPO_NAME:-}" ]]; then
+    REPO_NAME=$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null \
+        | sed 's|.*[/:]||; s|\.git$||') || true
+    REPO_NAME="${REPO_NAME:-$(basename "$REPO_ROOT")}"
+fi
+
+WORKTREE_BASE="${WORKTREE_BASE:-$HOME/.opencode-worktrees/$REPO_NAME}"
 TIMESHEET="$LOG_DIR/timesheet.jsonl"
 STALE_MINUTES="${STALE_MINUTES:-30}"
 POLL_SECONDS="${POLL_SECONDS:-20}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"      # max model attempts per run_with_fallback call
 BACKOFF_SECONDS="${BACKOFF_SECONDS:-300}"  # cooldown after all models fail for an issue
 _ISSUES_CACHE_TTL=600  # refresh issue list from GitHub every 10 minutes
+
+# ── Project commands (override these for your stack) ──────────────────────────
+# LINT_CMD   — command that lints/type-checks the project (must exit 0 on clean)
+# TEST_CMD   — command that runs the test suite
+# BUILD_CMD  — command that verifies the project builds (used in CI sanity checks)
+#              leave empty to skip build verification
+# MAIN_PUSH_ENV — env var prefix needed to bypass a push-protection hook, if any
+#                 e.g. "ALLOW_MAIN_PUSH=1" — leave empty if not needed
+LINT_CMD="${LINT_CMD:-make lint}"
+TEST_CMD="${TEST_CMD:-make test}"
+BUILD_CMD="${BUILD_CMD:-}"
+MIN_COVERAGE="${MIN_COVERAGE:-80}"
+MAIN_PUSH_ENV="${MAIN_PUSH_ENV:-}"
 
 # Dynamic issue list — populated by _load_issues, shuffled each call
 ISSUES=()
@@ -570,21 +592,20 @@ cmd_implement() {
 **Worktree:** \`$wt\`"
 
             local prompt
-            prompt="You are implementing a fix for GitHub issue #${issue} in the comic-pile repo.
+            prompt="You are implementing a fix for GitHub issue #${issue} in the $REPO_NAME repository.
 The repo is already checked out in your working directory.
 
 1. Read the issue in full: gh issue view ${issue}
 2. Understand the existing code before changing anything — read relevant files first
 3. Implement the fix following EVERY acceptance criterion in the issue
-4. Run: make lint — must pass with zero errors
-5. Run: make pytest — aim for ≥96% coverage; commit even if tests are not fully passing yet
+4. Run: $LINT_CMD — must pass with zero errors
+5. Run: $TEST_CMD — aim for ≥${MIN_COVERAGE:-80}% coverage; commit even if tests are not fully passing yet
 6. Commit your changes: git add -A && git -c core.hooksPath=/dev/null commit -m 'fix: <description> (closes #${issue})'
 7. Write a brief summary of every file you changed and why
 
 STANDARDS:
-- No Any types (ruff ANN401)
+- Follow the project's existing code style and linting rules (enforced by \$LINT_CMD)
 - Mobile-first, touch targets ≥44px for UI changes
-- Update docs/changelog.md
 - Do NOT open a PR — stop after committing
 - IMPORTANT: Always use 'git -c core.hooksPath=/dev/null commit' to bypass pre-commit hooks
 
@@ -637,13 +658,13 @@ cmd_review() {
             critique_file="$(state_dir "$issue")/review_critique.md"
 
             local prompt
-            prompt="You are a HARSH code reviewer for GitHub issue #${issue} in the comic-pile repo.
+            prompt="You are a HARSH code reviewer for GitHub issue #${issue} in the $REPO_NAME repository.
 The implementation is already in your working directory on branch $(branch_name "$issue").
 
 1. Read the issue requirements in full: gh issue view ${issue}
 2. Examine every change made: git diff main
-3. Run make lint — report any failures
-4. Run make pytest — report any failures or coverage below 96%
+3. Run $LINT_CMD — report any failures
+4. Run $TEST_CMD — report any failures or coverage below ${MIN_COVERAGE:-80}%
 5. Check EVERY acceptance criterion — mark each one PASS or FAIL
 6. Look hard for: missing edge cases, wrong behaviour, type errors, mobile/a11y issues, missing tests
 
@@ -741,7 +762,7 @@ cmd_fix() {
             fi
 
             local prompt
-            prompt="You are fixing issues for GitHub issue #${issue} in the comic-pile repo.
+            prompt="You are fixing issues for GitHub issue #${issue} in the $REPO_NAME repository.
 The code is already in your working directory on branch $(branch_name "$issue").
 
 ${fix_context}:
@@ -751,8 +772,8 @@ ${review_summary}
 
 Your tasks:
 1. Address EVERY numbered problem listed above
-2. Run make lint — must pass
-3. Run make pytest — aim for ≥96% coverage; commit even if not fully passing yet
+2. Run $LINT_CMD — must pass
+3. Run $TEST_CMD — aim for ≥${MIN_COVERAGE:-80}% coverage; commit even if not fully passing yet
 4. Commit your changes: git add -A && git -c core.hooksPath=/dev/null commit -m 'fix: address CI/review feedback for #${issue}'
 5. Push the branch: git push -u origin HEAD
 6. Write a brief summary of what you changed for each item
@@ -806,7 +827,7 @@ cmd_pr() {
             fi
 
             local prompt
-            prompt="You are opening a pull request for GitHub issue #${issue} in the comic-pile repo.
+            prompt="You are opening a pull request for GitHub issue #${issue} in the $REPO_NAME repository.
 The code is in your working directory on branch $(branch_name "$issue").
 
 Steps:
@@ -948,7 +969,7 @@ cmd_ci_check() {
             fi
 
             local prompt
-            prompt="You are a CI triage agent for GitHub issue #${issue} in the comic-pile repo.
+            prompt="You are a CI triage agent for GitHub issue #${issue} in the $REPO_NAME repository.
 PR #${pr_number} has failing CI checks. Your job is to analyze the failures and document
 what needs to be fixed.
 
@@ -1355,7 +1376,7 @@ cmd_main_fixer() {
 
             local fixer_prompt
             fixer_prompt=$(cat <<PROMPT
-You are a CI triage agent for the comic-pile repository. The CI job named '${job_name}'
+You are a CI triage agent for the $REPO_NAME repository. The CI job named '${job_name}'
 is currently failing on ${count} open PRs. When the same job fails across many PRs it means
 there is a regression on the main branch — NOT a problem in the individual PR branches.
 
@@ -1372,8 +1393,9 @@ Instructions:
    factually wrong assertion (e.g., wrong aria-label because the source label changed
    intentionally).
 3. After fixing, do a quick sanity check:
-   - Frontend issue: run  cd frontend && npm run build 2>&1 | tail -20
-   - Backend issue:  run  cd /mnt/extra/josh/code/comic-pile && uv run pytest --tb=short -q 2>&1 | tail -30
+   - If \$BUILD_CMD is set: run  cd $REPO_ROOT && $BUILD_CMD 2>&1 | tail -20
+   - Run: cd $REPO_ROOT && $LINT_CMD 2>&1 | tail -20
+   - Run: cd $REPO_ROOT && $TEST_CMD 2>&1 | tail -30
 4. Commit the fix with:  git add -p  then  git commit -m "fix(ci): <short description>"
 5. When completely done, output the exact string: ${sentinel}
 
@@ -1421,7 +1443,7 @@ PROMPT
         # ── 4. Push main + merge into all PR branches ───────────────────────
         if [[ "$fixed_something" == true ]]; then
             log_info "main_fixer — pushing main"
-            ALLOW_MAIN_PUSH=1 git -C "$REPO_ROOT" push origin main 2>&1 || \
+            env ${MAIN_PUSH_ENV:-_NOOP=1} git -C "$REPO_ROOT" push origin main 2>&1 || \
                 log_error "main_fixer — push to main failed"
 
             git -C "$REPO_ROOT" fetch origin main 2>/dev/null || true
